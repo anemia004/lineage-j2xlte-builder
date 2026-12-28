@@ -249,14 +249,23 @@ p.write_text(txt, encoding="utf-8")
 PY
 
 echo "[5/6] Packing & signing final ROM ZIP..."
-cd "$WORK/rom"
-zip -qry -0 "$WORK/unsigned.zip" system.new.dat.br
-zip -qry -u "$WORK/unsigned.zip" . -x system.new.dat.br
+(
+  cd "$WORK/rom"
+  zip -qry -0 "$WORK/unsigned.zip" system.new.dat.br
+  zip -qry -u "$WORK/unsigned.zip" . -x system.new.dat.br
+)
 rm -rf "$WORK/rom"
 
-export _JAVA_OPTIONS="-Xmx2048m"
-signapk -w "$HOME/j2keys/releasekey.x509.pem" "$HOME/j2keys/releasekey.pk8" \
-  "$WORK/unsigned.zip" "$OUT_ZIP"
+SIGNAPK_BIN="$(readlink -f "$(command -v signapk)")"
+if [[ "$SIGNAPK_BIN" == *.jar ]]; then
+  java -Xmx2048m -Djava.library.path=/usr/lib/x86_64-linux-gnu/jni:/usr/lib/jni \
+    -jar "$SIGNAPK_BIN" -w \
+    "$HOME/j2keys/releasekey.x509.pem" "$HOME/j2keys/releasekey.pk8" \
+    "$WORK/unsigned.zip" "$OUT_ZIP"
+else
+  signapk -w "$HOME/j2keys/releasekey.x509.pem" "$HOME/j2keys/releasekey.pk8" \
+    "$WORK/unsigned.zip" "$OUT_ZIP"
+fi
 rm -rf "$WORK"
 
 echo "[6/6] Done!"
