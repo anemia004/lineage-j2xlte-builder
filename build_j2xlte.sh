@@ -82,7 +82,8 @@ for line in lines:
             seen.add(k)
             continue
         if k in ("ro.lineage.display.version", "ro.lineage.version", "ro.modversion"):
-            out.append(f"{k}={re.sub(r'j3xlte\w*', f'j2xlte-by-{author}', v)}")
+            new_v = re.sub(r'j3xlte\w*', f'j2xlte-by-{author}', v)
+            out.append(f"{k}={new_v}")
             seen.add(k)
             continue
     out.append(line)
