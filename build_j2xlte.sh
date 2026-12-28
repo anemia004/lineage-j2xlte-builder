@@ -179,14 +179,14 @@ debugfs -R "cat $WF" "$IMG"
 echo ""
 e2fsck -n -f "$IMG"
 
-echo "[3/6] Repacking system.new.dat.br..."
+echo "[3/6] Moving raw system.new.dat (fast-flash)..."
 img2simg "$IMG" "$WORK/system.sparse.img"
 rm -f "$IMG"
 
 python3 /tmp/j2build/tools/img2sdat/img2sdat.py "$WORK/system.sparse.img" -o "$WORK/out_dat" -v 4 -p system
 rm -f "$WORK/system.sparse.img"
 
-brotli -q 6 -f "$WORK/out_dat/system.new.dat" -o "$WORK/rom/system.new.dat.br"
+mv -f "$WORK/out_dat/system.new.dat" "$WORK/rom/system.new.dat"
 mv -f "$WORK/out_dat/system.transfer.list" "$WORK/rom/system.transfer.list"
 mv -f "$WORK/out_dat/system.patch.dat" "$WORK/rom/system.patch.dat"
 rm -rf "$WORK/out_dat" "$WORK/patch"
@@ -251,8 +251,44 @@ PY
 echo "[5/6] Packing & signing final ROM ZIP..."
 (
   cd "$WORK/rom"
-  zip -qry -0 "$WORK/unsigned.zip" system.new.dat.br
-  zip -qry -u "$WORK/unsigned.zip" . -x system.new.dat.br
+  rm -f system.new.dat.br
+  [ -f system.new.dat ] || { echo "ERROR: system.new.dat missing"; exit 1; }
+  python3 - << 'SG_BANNER_EOF'
+import pathlib, re
+
+us = pathlib.Path("META-INF/com/google/android/updater-script")
+txt = us.read_text(encoding="utf-8")
+txt = txt.replace("system.new.dat.br", "system.new.dat")
+
+banner_lines = [
+    r"========================================",
+    r"     _   ___  __  __  _    _____   ___  ",
+    r"  _ | | |_  ) \ \/ / | |  |_   _| | __| ",
+    r" | || |  / /   >  <  | |_   | |   | _|  ",
+    r"  \__/  /___| /_/\_\ |___|  |_|   |___| ",
+    r"========================================",
+    r" ROM     : LineageOS 16.0 (Android 9)   ",
+    r" Device  : Galaxy J2 2016 (SM-J210F)    ",
+    r" Ported  : anemia004                    ",
+    r" Fixed   : anemia004                    ",
+    r" Source  : github.com/anemia004         ",
+    r"========================================",
+]
+banner = "".join(
+    'ui_print("' + l.replace("\\", "\\\\").replace('"', '\\"') + '");\n'
+    for l in banner_lines
+)
+
+txt = re.sub(
+    r'ui_print\("=+"\);\nui_print\("[^"]*Port by[^"]*"\);\nui_print\("=+"\);\n?',
+    "",
+    txt,
+    count=1,
+)
+us.write_text(banner + txt, encoding="utf-8")
+SG_BANNER_EOF
+  zip -qry -1 "$WORK/unsigned.zip" system.new.dat
+  zip -qry -u -1 "$WORK/unsigned.zip" . -x system.new.dat
 )
 rm -rf "$WORK/rom"
 
