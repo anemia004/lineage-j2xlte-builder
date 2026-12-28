@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AUTHOR="${AUTHOR:-anemia004}"
+BASE_ZIP="/tmp/j2build/input/lineage-16.0-20261221-UNOFFICIAL-j3xlte.zip"
+BOOT_IMG="/tmp/j2build/input/boot_j2dt.img"
+OUT_ZIP="/tmp/j2build/lineage-16.0-20261221-UNOFFICIAL-j2xlte-by-${AUTHOR}.zip"
+
+for req in "$BASE_ZIP" "$BOOT_IMG" "$HOME/j2keys/releasekey.x509.pem" "$HOME/j2keys/releasekey.pk8"; do
+  if [ ! -f "$req" ]; then
+    echo "ERROR: Missing required file: $req"
+    exit 1
+  fi
+done
+
+WORK="/tmp/j2build/work"
+rm -rf "$WORK"
+mkdir -p "$WORK"/{rom,patch,out_dat}
+
+echo "[1/6] Unpacking untouched OG j3xlte base ROM..."
+unzip -q "$BASE_ZIP" -d "$WORK/rom"
+brotli -d "$WORK/rom/system.new.dat.br" -o "$WORK/system.new.dat"
+rm -f "$WORK/rom/system.new.dat.br"
+
+python3 /tmp/j2build/tools/sdat2img/sdat2img.py \
+  "$WORK/rom/system.transfer.list" \
+  "$WORK/system.new.dat" \
+  "$WORK/system.img"
+rm -f "$WORK/system.new.dat"
+
+IMG="$WORK/system.img"
+
+ext4_exists() {
+  debugfs -R "stat $1" "$IMG" 2>/dev/null | grep -q "Inode:"
+}
+
+get_xattr() {
+  local target="$1" out="$2" fallback="$3"
+  rm -f "$out"
+  debugfs -R "ea_get -f $out $target security.selinux" "$IMG" >/dev/null 2>&1 || true
+  if [ ! -s "$out" ]; then
+    printf '%s\0' "$fallback" > "$out"
+  fi
+}
+
+P=""
+if ! ext4_exists "/build.prop"; then
+  if ext4_exists "/system/build.prop"; then
+    P="/system"
+  else
+    echo "ERROR: build.prop not found in system.img"
+    exit 1
+  fi
+fi
+echo "Detected system prefix: '${P:-/}'"
+
+echo "[2/6] Baking j2xlte identity, author, RIL init, clean APN, and Wi-Fi pmf=0..."
+
+# A. Patch build.prop (SM-J210F / j2xlte + Author)
+debugfs -R "dump $P/build.prop $WORK/patch/build.prop" "$IMG"
+get_xattr "$P/build.prop" "$WORK/patch/build.xattr" "u:object_r:system_file:s0"
+
+AUTHOR="$AUTHOR" python3 - "$WORK/patch/build.prop" "$WORK/patch/build.new.prop" <<'PY'
+import os, re, sys
+author = os.environ["AUTHOR"]
+lines = open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines()
+repl = {
+    "ro.product.model": "SM-J210F",
+    "ro.product.device": "j2xlte",
+    "ro.product.name": "lineage_j2xlte",
+    "ro.build.product": "j2xlte",
+    "ro.lineage.device": "j2xlte",
+    "ro.build.user": author,
+    "ro.build.host": f"{author}-j2xlte",
+}
+out, seen = [], set()
+for line in lines:
+    if "=" in line and not line.lstrip().startswith("#"):
+        k, v = line.split("=", 1)
+        if k in repl:
+            out.append(f"{k}={repl[k]}")
+            seen.add(k)
+            continue
+        if k in ("ro.lineage.display.version", "ro.lineage.version", "ro.modversion"):
+            out.append(f"{k}={re.sub(r'j3xlte\w*', f'j2xlte-by-{author}', v)}")
+            seen.add(k)
+            continue
+    out.append(line)
+for k, v in repl.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+open(sys.argv[2], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+PY
+
+debugfs -w "$IMG" <<EOF
+rm $P/build.prop
+write $WORK/patch/build.new.prop $P/build.prop
+sif $P/build.prop mode 0100644
+sif $P/build.prop uid 0
+sif $P/build.prop gid 0
+ea_set -f $WORK/patch/build.xattr $P/build.prop security.selinux
+EOF
+
+# B. Inject native RIL telephony.db symlink + prox_cal permission init script
+cat <<'RC' > "$WORK/patch/init.j2xlte_portfix.rc"
+# Native SM-J210F (j2xlte) fixes for LineageOS 16.0
+on post-fs-data
+    mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
+    symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
+    chown radio radio /data/data/com.android.providers.telephony/databases
+    restorecon_recursive /data/data/com.android.providers.telephony/databases
+
+on property:sys.boot_completed=1
+    mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
+    symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
+    chown radio radio /data/data/com.android.providers.telephony/databases
+    restorecon_recursive /data/data/com.android.providers.telephony/databases
+    chmod 0644 /efs/FactoryApp/prox_cal
+RC
+printf 'u:object_r:system_file:s0\0' > "$WORK/patch/sysfile.xattr"
+
+debugfs -w "$IMG" <<EOF
+rm $P/etc/init/init.j2xlte_portfix.rc
+write $WORK/patch/init.j2xlte_portfix.rc $P/etc/init/init.j2xlte_portfix.rc
+sif $P/etc/init/init.j2xlte_portfix.rc mode 0100644
+sif $P/etc/init/init.j2xlte_portfix.rc uid 0
+sif $P/etc/init/init.j2xlte_portfix.rc gid 0
+ea_set -f $WORK/patch/sysfile.xattr $P/etc/init/init.j2xlte_portfix.rc security.selinux
+EOF
+
+# C. Strip broken MSISDN credentials from apns-conf.xml
+for APN in "$P/etc/apns-conf.xml" "$P/product/etc/apns-conf.xml"; do
+  if ext4_exists "$APN"; then
+    debugfs -R "dump $APN $WORK/patch/apns.xml" "$IMG"
+    get_xattr "$APN" "$WORK/patch/apns.xattr" "u:object_r:system_file:s0"
+    sed 's/user="MSISDN"/user=""/g; s/password="MSISDN"/password=""/g' "$WORK/patch/apns.xml" > "$WORK/patch/apns.clean.xml"
+    debugfs -w "$IMG" <<EOF
+rm $APN
+write $WORK/patch/apns.clean.xml $APN
+sif $APN mode 0100644
+sif $APN uid 0
+sif $APN gid 0
+ea_set -f $WORK/patch/apns.xattr $APN security.selinux
+EOF
+  fi
+done
+
+# D. SC2331 Wi-Fi fix: set pmf=0 in wpa_supplicant_overlay.conf
+WF=""
+for cand in "$P/vendor/etc/wifi/wpa_supplicant_overlay.conf" "/vendor/etc/wifi/wpa_supplicant_overlay.conf"; do
+  if ext4_exists "$cand"; then
+    WF="$cand"
+    break
+  fi
+done
+if [ -z "$WF" ]; then
+  echo "ERROR: wpa_supplicant_overlay.conf not found in system.img"
+  exit 1
+fi
+
+debugfs -R "dump $WF $WORK/patch/wpa_overlay.conf" "$IMG"
+get_xattr "$WF" "$WORK/patch/wpa_overlay.xattr" "u:object_r:vendor_configs_file:s0"
+tr -d '\r' < "$WORK/patch/wpa_overlay.conf" | sed 's/^pmf=.*/pmf=0/' > "$WORK/patch/wpa_overlay.new.conf"
+grep -q '^pmf=0$' "$WORK/patch/wpa_overlay.new.conf" || printf '\npmf=0\n' >> "$WORK/patch/wpa_overlay.new.conf"
+
+debugfs -w "$IMG" <<EOF
+rm $WF
+write $WORK/patch/wpa_overlay.new.conf $WF
+sif $WF mode 0100644
+sif $WF uid 0
+sif $WF gid 0
+ea_set -f $WORK/patch/wpa_overlay.xattr $WF security.selinux
+EOF
+
+# Verify patched Wi-Fi overlay & ext4 filesystem integrity
+echo "--- Patched $WF ---"
+debugfs -R "cat $WF" "$IMG"
+echo ""
+e2fsck -n -f "$IMG"
+
+echo "[3/6] Repacking system.new.dat.br..."
+img2simg "$IMG" "$WORK/system.sparse.img"
+rm -f "$IMG"
+
+python3 /tmp/j2build/tools/img2sdat/img2sdat.py "$WORK/system.sparse.img" -o "$WORK/out_dat" -v 4 -p system
+rm -f "$WORK/system.sparse.img"
+
+brotli -q 6 -f "$WORK/out_dat/system.new.dat" -o "$WORK/rom/system.new.dat.br"
+mv -f "$WORK/out_dat/system.transfer.list" "$WORK/rom/system.transfer.list"
+mv -f "$WORK/out_dat/system.patch.dat" "$WORK/rom/system.patch.dat"
+rm -rf "$WORK/out_dat" "$WORK/patch"
+
+echo "[4/6] Swapping boot_j2dt.img and patching updater-script..."
+rm -f "$WORK/rom/META-INF/MANIFEST.MF" "$WORK/rom/META-INF/CERT.SF" "$WORK/rom/META-INF/CERT.RSA"
+cp -f "$BOOT_IMG" "$WORK/rom/boot.img"
+
+AUTHOR="$AUTHOR" python3 - "$WORK/rom/META-INF/com/google/android/updater-script" <<'PY'
+import os, pathlib, sys
+author = os.environ["AUTHOR"]
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+
+idx = txt.find("assert(")
+if idx != -1:
+    depth, in_str, esc, end = 0, False, False, -1
+    for i in range(idx + 6, len(txt)):
+        ch = txt[i]
+        if in_str:
+            if esc: esc = False
+            elif ch == "\\": esc = True
+            elif ch == '"': in_str = False
+            continue
+        if ch == '"': in_str = True
+        elif ch == "(": depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                while end < len(txt) and txt[end] in " \t": end += 1
+                if end < len(txt) and txt[end] == ";": end += 1
+                break
+    if end != -1:
+        new_assert = (
+            'assert(getprop("ro.product.device") == "j2xlte" || '
+            'getprop("ro.build.product") == "j2xlte" || '
+            'getprop("ro.product.device") == "j2xltedd" || '
+            'getprop("ro.build.product") == "j2xltedd" || '
+            'abort("E3004: This package is for Samsung Galaxy J2 2016 (j2xlte); this device is " + getprop("ro.product.device") + "."););\n'
+            'ui_print("========================================");\n'
+            'ui_print("  LineageOS 16.0 - Galaxy J2 2016 (SM-J210F)");\n'
+            f'ui_print("  Device: j2xlte | Port by {author}");\n'
+            'ui_print("========================================");'
+        )
+        txt = txt[:idx] + new_assert + txt[end:]
+
+efs_hook = (
+    '\nui_print("Calibrating CM36672P proximity sensor (0x07d0)...");\n'
+    'run_program("/sbin/sh", "-c", "umount /efs 2>/dev/null; mkdir -p /tmp/j2efs && '
+    'mount -t ext4 -o rw /dev/block/mmcblk0p17 /tmp/j2efs && mkdir -p /tmp/j2efs/FactoryApp && '
+    'printf \'\\\\320\\\\007\' > /tmp/j2efs/FactoryApp/prox_cal && '
+    'chown 1000:1000 /tmp/j2efs/FactoryApp/prox_cal && chmod 0644 /tmp/j2efs/FactoryApp/prox_cal && '
+    'chcon u:object_r:system_data_file:s0 /tmp/j2efs/FactoryApp/prox_cal 2>/dev/null; '
+    'sync; umount /tmp/j2efs 2>/dev/null; true");\n'
+)
+marker = "set_progress(1.000000);"
+txt = txt.replace(marker, efs_hook + marker, 1) if marker in txt else txt + efs_hook
+p.write_text(txt, encoding="utf-8")
+PY
+
+echo "[5/6] Packing & signing final ROM ZIP..."
+cd "$WORK/rom"
+zip -qry -0 "$WORK/unsigned.zip" system.new.dat.br
+zip -qry -u "$WORK/unsigned.zip" . -x system.new.dat.br
+rm -rf "$WORK/rom"
+
+export _JAVA_OPTIONS="-Xmx2048m"
+signapk -w "$HOME/j2keys/releasekey.x509.pem" "$HOME/j2keys/releasekey.pk8" \
+  "$WORK/unsigned.zip" "$OUT_ZIP"
+rm -rf "$WORK"
+
+echo "[6/6] Done!"
+ls -lh "$OUT_ZIP"
+sha256sum "$OUT_ZIP"

@@ -1,0 +1,74 @@
+name: Build LineageOS 16.0 j2xlte
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag for the finished ROM ZIP"
+        required: true
+        default: "v1.0-j2xlte"
+      author_name:
+        description: "Author name shown in build.prop and updater-script"
+        required: true
+        default: "anemia004"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            brotli android-sdk-libsparse-utils e2fsprogs signapk openssl python3 git zip unzip
+          sudo apt-get clean
+
+      - name: Download untouched base inputs & repack tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/j2build/input /tmp/j2build/tools
+          git clone --depth 1 https://github.com/xpirt/sdat2img.git /tmp/j2build/tools/sdat2img
+          git clone --depth 1 https://github.com/xpirt/img2sdat.git /tmp/j2build/tools/img2sdat
+          gh release download base-inputs -R "${{ github.repository }}" -D /tmp/j2build/input
+          ls -lh /tmp/j2build/input
+
+      - name: Decode & unlock password-protected signing keys
+        env:
+          SIGNING_KEYS_B64: ${{ secrets.SIGNING_KEYS_B64 }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          mkdir -p "$HOME/j2keys"
+          printf '%s' "$SIGNING_KEYS_B64" | base64 -d | tar -xzf - -C "$HOME/j2keys"
+          for k in releasekey platform shared media; do
+            openssl pkcs8 -in "$HOME/j2keys/${k}.pk8" -inform DER \
+              -passin env:KEY_PASS -topk8 -outform DER -nocrypt \
+              -out "$HOME/j2keys/${k}.dec.pk8"
+            mv "$HOME/j2keys/${k}.dec.pk8" "$HOME/j2keys/${k}.pk8"
+          done
+
+      - name: Run build_j2xlte.sh
+        env:
+          AUTHOR: ${{ inputs.author_name }}
+        run: |
+          chmod +x build_j2xlte.sh
+          bash build_j2xlte.sh
+
+      - name: Publish signed ROM ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          OUT_ZIP="/tmp/j2build/lineage-16.0-20261221-UNOFFICIAL-j2xlte-by-${{ inputs.author_name }}.zip"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT_ZIP" -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$OUT_ZIP" -R "${{ github.repository }}" \
+              --title "LineageOS 16.0 j2xlte ($TAG)" \
+              --notes "SM-J210F (j2xlte) port from untouched j3xlte LineageOS 16.0 base (credit to original j3xlte maintainer). Includes boot_j2dt.img, CM36672P 0x07d0 prox_cal, native RIL telephony.db symlink, clean BSNL APN, and SC2331 Wi-Fi pmf=0."
+          fi
