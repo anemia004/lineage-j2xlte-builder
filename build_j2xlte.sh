@@ -103,60 +103,50 @@ ea_set -f $WORK/patch/build.xattr $P/build.prop security.selinux
 EOF
 
 # B. Inject native RIL telephony.db symlink + prox_cal permission init script
-cat <<'SH' > "$WORK/patch/j2xlte_portfix.sh"
-#!/system/bin/sh
-PKG_CE="/data/data/com.android.providers.telephony"
-DB="$PKG_CE/databases/telephony.db"
-TGT="/data/user_de/0/com.android.providers.telephony/databases/telephony.db"
-
-# Wait up to 90s on first boot for installd & TelephonyProvider to create both paths
-i=0
-while [ $i -lt 45 ]; do
-    [ -d "$PKG_CE" ] && [ -f "$TGT" ] && break
-    sleep 2
-    i=$((i + 1))
+# Patch libsec-ril*.so to read /vendor/telephony.db -> /data/user_de/0/.../telephony.db
+for lib in libsec-ril.so libsec-ril-dsds.so; do
+    debugfs -R "dump $P/vendor/lib/$lib $WORK/patch/$lib" "$IMG"
+    python3 - "$WORK/patch/$lib" <<'PYRIL'
+import sys
+p = sys.argv[1]
+old = b"/data/data/com.android.providers.telephony/databases/telephony.db\x00"
+new = b"/vendor/telephony.db\x00".ljust(len(old), b"\x00")
+data = open(p, "rb").read()
+cnt = data.count(old)
+assert cnt == 1, f"{p}: expected 1 telephony.db string, found {cnt}"
+patched = data.replace(old, new, 1)
+assert len(patched) == len(data), f"{p}: size mismatch"
+open(p, "wb").write(patched)
+print(f"Patched {p} -> /vendor/telephony.db")
+PYRIL
 done
-
-if [ -f "$TGT" ]; then
-    if [ ! -L "$DB" ] || ! ls -ldZ "$DB" 2>/dev/null | grep -q "u:object_r:radio_data_file:s0"; then
-        mkdir -p "$PKG_CE/databases"
-        ln -sf "$TGT" "$DB"
-        chown -R radio:radio "$PKG_CE/databases"
-        restorecon -R "$PKG_CE/databases"
-        # Refresh radio gently instead of ctl.restart (avoids No Service hang)
-        settings put global airplane_mode_on 1
-        am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true
-        sleep 3
-        settings put global airplane_mode_on 0
-        am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false
-    fi
-fi
-chmod 0644 /efs/FactoryApp/prox_cal
-SH
 
 cat <<'RC' > "$WORK/patch/init.j2xlte_portfix.rc"
 # Native SM-J210F (j2xlte) fixes for LineageOS 16.0
-service j2xlte_rilfix /system/bin/sh /system/bin/j2xlte_portfix.sh
-    class main
-    user root
-    group root
-    seclabel u:r:su:s0
-    oneshot
-    disabled
-
 on property:sys.boot_completed=1
     chmod 0644 /efs/FactoryApp/prox_cal
-    start j2xlte_rilfix
 RC
 printf 'u:object_r:system_file:s0\0' > "$WORK/patch/sysfile.xattr"
+printf 'u:object_r:vendor_file:s0\0' > "$WORK/patch/vendorfile.xattr"
 
 debugfs -w "$IMG" <<EOF
-rm $P/bin/j2xlte_portfix.sh
-write $WORK/patch/j2xlte_portfix.sh $P/bin/j2xlte_portfix.sh
-sif $P/bin/j2xlte_portfix.sh mode 0100755
-sif $P/bin/j2xlte_portfix.sh uid 0
-sif $P/bin/j2xlte_portfix.sh gid 0
-ea_set -f $WORK/patch/sysfile.xattr $P/bin/j2xlte_portfix.sh security.selinux
+rm $P/vendor/lib/libsec-ril.so
+write $WORK/patch/libsec-ril.so $P/vendor/lib/libsec-ril.so
+sif $P/vendor/lib/libsec-ril.so mode 0100644
+sif $P/vendor/lib/libsec-ril.so uid 0
+sif $P/vendor/lib/libsec-ril.so gid 0
+ea_set -f $WORK/patch/vendorfile.xattr $P/vendor/lib/libsec-ril.so security.selinux
+rm $P/vendor/lib/libsec-ril-dsds.so
+write $WORK/patch/libsec-ril-dsds.so $P/vendor/lib/libsec-ril-dsds.so
+sif $P/vendor/lib/libsec-ril-dsds.so mode 0100644
+sif $P/vendor/lib/libsec-ril-dsds.so uid 0
+sif $P/vendor/lib/libsec-ril-dsds.so gid 0
+ea_set -f $WORK/patch/vendorfile.xattr $P/vendor/lib/libsec-ril-dsds.so security.selinux
+rm $P/vendor/telephony.db
+symlink $P/vendor/telephony.db /data/user_de/0/com.android.providers.telephony/databases/telephony.db
+sif $P/vendor/telephony.db uid 0
+sif $P/vendor/telephony.db gid 0
+ea_set -f $WORK/patch/vendorfile.xattr $P/vendor/telephony.db security.selinux
 rm $P/etc/init/init.j2xlte_portfix.rc
 write $WORK/patch/init.j2xlte_portfix.rc $P/etc/init/init.j2xlte_portfix.rc
 sif $P/etc/init/init.j2xlte_portfix.rc mode 0100644
@@ -164,6 +154,11 @@ sif $P/etc/init/init.j2xlte_portfix.rc uid 0
 sif $P/etc/init/init.j2xlte_portfix.rc gid 0
 ea_set -f $WORK/patch/sysfile.xattr $P/etc/init/init.j2xlte_portfix.rc security.selinux
 EOF
+
+# Verify symlink target and SELinux label inside system.img
+LNK_TGT=$(debugfs -R "cat $P/vendor/telephony.db" "$IMG" 2>/dev/null)
+[ "$LNK_TGT" = "/data/user_de/0/com.android.providers.telephony/databases/telephony.db" ] || { echo "ERROR: bad symlink target: $LNK_TGT"; exit 1; }
+debugfs -R "ea_get $P/vendor/telephony.db security.selinux" "$IMG" | grep -q "u:object_r:vendor_file:s0" || { echo "ERROR: missing vendor_file xattr"; exit 1; }
 
 # C. Strip broken MSISDN credentials from apns-conf.xml
 for APN in "$P/etc/apns-conf.xml" "$P/product/etc/apns-conf.xml"; do
