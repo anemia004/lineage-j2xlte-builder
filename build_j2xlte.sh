@@ -109,12 +109,14 @@ on post-fs-data
     mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
     symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
     chown radio radio /data/data/com.android.providers.telephony/databases
+    chmod 0771 /data/data/com.android.providers.telephony/databases
     restorecon_recursive /data/data/com.android.providers.telephony/databases
 
 on property:sys.boot_completed=1
     mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
     symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
     chown radio radio /data/data/com.android.providers.telephony/databases
+    chmod 0771 /data/data/com.android.providers.telephony/databases
     restorecon_recursive /data/data/com.android.providers.telephony/databases
     chmod 0644 /efs/FactoryApp/prox_cal
 RC

@@ -1,0 +1,19 @@
+[1mdiff --git a/build_j2xlte.sh b/build_j2xlte.sh[m
+[1mindex 6da866c..5f37dbb 100755[m
+[1m--- a/build_j2xlte.sh[m
+[1m+++ b/build_j2xlte.sh[m
+[36m@@ -109,12 +109,14 @@[m [mon post-fs-data[m
+     mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio[m
+     symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db[m
+     chown radio radio /data/data/com.android.providers.telephony/databases[m
+[32m+[m[32m    chmod 0771 /data/data/com.android.providers.telephony/databases[m
+     restorecon_recursive /data/data/com.android.providers.telephony/databases[m
+ [m
+ on property:sys.boot_completed=1[m
+     mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio[m
+     symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db[m
+     chown radio radio /data/data/com.android.providers.telephony/databases[m
+[32m+[m[32m    chmod 0771 /data/data/com.android.providers.telephony/databases[m
+     restorecon_recursive /data/data/com.android.providers.telephony/databases[m
+     chmod 0644 /efs/FactoryApp/prox_cal[m
+ RC[m
