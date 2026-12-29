@@ -105,19 +105,31 @@ EOF
 # B. Inject native RIL telephony.db symlink + prox_cal permission init script
 cat <<'SH' > "$WORK/patch/j2xlte_portfix.sh"
 #!/system/bin/sh
-DB="/data/data/com.android.providers.telephony/databases/telephony.db"
+PKG_CE="/data/data/com.android.providers.telephony"
+DB="$PKG_CE/databases/telephony.db"
 TGT="/data/user_de/0/com.android.providers.telephony/databases/telephony.db"
 
-if [ ! -L "$DB" ] || ! ls -ldZ "$DB" 2>/dev/null | grep -q "u:object_r:radio_data_file:s0"; then
-    mkdir -p /data/data/com.android.providers.telephony/databases
-    ln -sf "$TGT" "$DB"
-    chown -R radio:radio /data/data/com.android.providers.telephony/databases
-    restorecon -R /data/data/com.android.providers.telephony/databases
-    for svc in ril-daemon ril-daemon1 ril-daemon2 vendor.ril-daemon; do
-        if [ "$(getprop init.svc.$svc)" = "running" ]; then
-            setprop ctl.restart "$svc"
-        fi
-    done
+# Wait up to 90s on first boot for installd & TelephonyProvider to create both paths
+i=0
+while [ $i -lt 45 ]; do
+    [ -d "$PKG_CE" ] && [ -f "$TGT" ] && break
+    sleep 2
+    i=$((i + 1))
+done
+
+if [ -f "$TGT" ]; then
+    if [ ! -L "$DB" ] || ! ls -ldZ "$DB" 2>/dev/null | grep -q "u:object_r:radio_data_file:s0"; then
+        mkdir -p "$PKG_CE/databases"
+        ln -sf "$TGT" "$DB"
+        chown -R radio:radio "$PKG_CE/databases"
+        restorecon -R "$PKG_CE/databases"
+        # Refresh radio gently instead of ctl.restart (avoids No Service hang)
+        settings put global airplane_mode_on 1
+        am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true
+        sleep 3
+        settings put global airplane_mode_on 0
+        am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false
+    fi
 fi
 chmod 0644 /efs/FactoryApp/prox_cal
 SH
