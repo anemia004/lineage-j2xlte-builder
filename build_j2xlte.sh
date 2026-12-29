@@ -103,26 +103,48 @@ ea_set -f $WORK/patch/build.xattr $P/build.prop security.selinux
 EOF
 
 # B. Inject native RIL telephony.db symlink + prox_cal permission init script
+cat <<'SH' > "$WORK/patch/j2xlte_portfix.sh"
+#!/system/bin/sh
+DB="/data/data/com.android.providers.telephony/databases/telephony.db"
+TGT="/data/user_de/0/com.android.providers.telephony/databases/telephony.db"
+
+if [ ! -L "$DB" ] || ! ls -ldZ "$DB" 2>/dev/null | grep -q "u:object_r:radio_data_file:s0"; then
+    mkdir -p /data/data/com.android.providers.telephony/databases
+    ln -sf "$TGT" "$DB"
+    chown -R radio:radio /data/data/com.android.providers.telephony/databases
+    restorecon -R /data/data/com.android.providers.telephony/databases
+    for svc in ril-daemon ril-daemon1 ril-daemon2 vendor.ril-daemon; do
+        if [ "$(getprop init.svc.$svc)" = "running" ]; then
+            setprop ctl.restart "$svc"
+        fi
+    done
+fi
+chmod 0644 /efs/FactoryApp/prox_cal
+SH
+
 cat <<'RC' > "$WORK/patch/init.j2xlte_portfix.rc"
 # Native SM-J210F (j2xlte) fixes for LineageOS 16.0
-on post-fs-data
-    mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
-    symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
-    chown radio radio /data/data/com.android.providers.telephony/databases
-    chmod 0771 /data/data/com.android.providers.telephony/databases
-    restorecon_recursive /data/data/com.android.providers.telephony/databases
+service j2xlte_rilfix /system/bin/sh /system/bin/j2xlte_portfix.sh
+    class main
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+    disabled
 
 on property:sys.boot_completed=1
-    mkdir /data/data/com.android.providers.telephony/databases 0771 radio radio
-    symlink /data/user_de/0/com.android.providers.telephony/databases/telephony.db /data/data/com.android.providers.telephony/databases/telephony.db
-    chown radio radio /data/data/com.android.providers.telephony/databases
-    chmod 0771 /data/data/com.android.providers.telephony/databases
-    restorecon_recursive /data/data/com.android.providers.telephony/databases
     chmod 0644 /efs/FactoryApp/prox_cal
+    start j2xlte_rilfix
 RC
 printf 'u:object_r:system_file:s0\0' > "$WORK/patch/sysfile.xattr"
 
 debugfs -w "$IMG" <<EOF
+rm $P/bin/j2xlte_portfix.sh
+write $WORK/patch/j2xlte_portfix.sh $P/bin/j2xlte_portfix.sh
+sif $P/bin/j2xlte_portfix.sh mode 0100755
+sif $P/bin/j2xlte_portfix.sh uid 0
+sif $P/bin/j2xlte_portfix.sh gid 0
+ea_set -f $WORK/patch/sysfile.xattr $P/bin/j2xlte_portfix.sh security.selinux
 rm $P/etc/init/init.j2xlte_portfix.rc
 write $WORK/patch/init.j2xlte_portfix.rc $P/etc/init/init.j2xlte_portfix.rc
 sif $P/etc/init/init.j2xlte_portfix.rc mode 0100644
