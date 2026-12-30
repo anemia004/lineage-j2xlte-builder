@@ -54,7 +54,7 @@ if ! ext4_exists "/build.prop"; then
 fi
 echo "Detected system prefix: '${P:-/}'"
 
-echo "[2/6] Baking j2xlte identity, author, RIL init, clean APN, and Wi-Fi pmf=0..."
+echo "[2/6] Baking j2xlte identity, author, RIL init, clean APN, Wi-Fi pmf=0, and netd hotspot fix..."
 
 # A. Patch build.prop (SM-J210F / j2xlte + Author)
 debugfs -R "dump $P/build.prop $WORK/patch/build.prop" "$IMG"
@@ -203,6 +203,36 @@ sif $WF uid 0
 sif $WF gid 0
 ea_set -f $WORK/patch/wpa_overlay.xattr $WF security.selinux
 EOF
+
+# E. Hotspot / tethering fix: replace unsupported "-j CT --helper ftp" in netd
+if ext4_exists "$P/bin/netd"; then
+  debugfs -R "dump $P/bin/netd $WORK/patch/netd" "$IMG"
+  get_xattr "$P/bin/netd" "$WORK/patch/netd.xattr" "u:object_r:netd_exec:s0"
+  python3 - "$WORK/patch/netd" <<'PYNETD'
+import sys
+p = sys.argv[1]
+data = open(p, "rb").read()
+old = b"-j CT --helper ftp\x00"
+new = b"-j RETURN" + b"\x00" * (len(old) - 9)
+cnt = data.count(old)
+assert cnt == 1, f"{p}: expected 1 match for {old!r}, found {cnt}"
+patched = data.replace(old, new, 1)
+assert len(patched) == len(data), f"{p}: size mismatch after patch"
+open(p, "wb").write(patched)
+print(f"Patched {p}: replaced {old!r} -> {new!r} (1x)")
+PYNETD
+  debugfs -w "$IMG" <<EOF
+rm $P/bin/netd
+write $WORK/patch/netd $P/bin/netd
+sif $P/bin/netd mode 0100755
+sif $P/bin/netd uid 0
+sif $P/bin/netd gid 2000
+ea_set -f $WORK/patch/netd.xattr $P/bin/netd security.selinux
+EOF
+else
+  echo "ERROR: $P/bin/netd not found in system.img"
+  exit 1
+fi
 
 # Verify patched Wi-Fi overlay & ext4 filesystem integrity
 echo "--- Patched $WF ---"
