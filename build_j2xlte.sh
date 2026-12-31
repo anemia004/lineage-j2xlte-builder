@@ -54,9 +54,9 @@ if ! ext4_exists "/build.prop"; then
 fi
 echo "Detected system prefix: '${P:-/}'"
 
-echo "[2/6] Baking j2xlte identity, author, RIL init, clean APN, Wi-Fi pmf=0, and netd hotspot fix..."
+echo "[2/6] Baking j2xlte identity, RAM tuning, vendor fingerprint sync, RIL/Wi-Fi init, clean APN, pmf=0, and netd hotspot fix..."
 
-# A. Patch build.prop (SM-J210F / j2xlte + Author)
+# A. Patch build.prop (SM-J210F / j2xlte + Author + safe 2 GB RAM tuning)
 debugfs -R "dump $P/build.prop $WORK/patch/build.prop" "$IMG"
 get_xattr "$P/build.prop" "$WORK/patch/build.xattr" "u:object_r:system_file:s0"
 
@@ -72,6 +72,12 @@ repl = {
     "ro.lineage.device": "j2xlte",
     "ro.build.user": author,
     "ro.build.host": f"{author}-j2xlte",
+    "dalvik.vm.heapmaxfree": "4m",
+    "ro.sys.fw.bg_apps_limit": "16",
+    "ro.hwui.texture_cache_size": "36",
+    "ro.hwui.layer_cache_size": "24",
+    "ro.hwui.path_cache_size": "12",
+    "ro.hwui.drop_shadow_cache_size": "4",
 }
 out, seen = [], set()
 for line in lines:
@@ -102,7 +108,53 @@ sif $P/build.prop gid 0
 ea_set -f $WORK/patch/build.xattr $P/build.prop security.selinux
 EOF
 
-# B. Inject native RIL telephony.db symlink + prox_cal permission init script
+# A2. Fix post-boot "Internal problem with your device" warning (sync vendor fingerprint)
+VP=""
+for cand in "$P/vendor/build.prop" "/vendor/build.prop"; do
+  if ext4_exists "$cand"; then
+    VP="$cand"
+    break
+  fi
+done
+if [ -n "$VP" ]; then
+  debugfs -R "dump $VP $WORK/patch/vendor.build.prop" "$IMG"
+  get_xattr "$VP" "$WORK/patch/vendor.build.xattr" "u:object_r:vendor_file:s0"
+  python3 - "$WORK/patch/build.new.prop" "$WORK/patch/vendor.build.prop" "$WORK/patch/vendor.build.new.prop" <<'PYFP'
+import sys
+sys_fp = ""
+for line in open(sys.argv[1], encoding="utf-8", errors="ignore").read().splitlines():
+    if line.startswith("ro.build.fingerprint="):
+        sys_fp = line.split("=", 1)[1].strip()
+        break
+assert sys_fp, "ro.build.fingerprint not found in system build.prop"
+
+lines = open(sys.argv[2], encoding="utf-8", errors="ignore").read().splitlines()
+out, replaced = [], False
+for line in lines:
+    if line.startswith("ro.vendor.build.fingerprint="):
+        out.append(f"ro.vendor.build.fingerprint={sys_fp}")
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    out.append(f"ro.vendor.build.fingerprint={sys_fp}")
+
+open(sys.argv[3], "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+print(f"Synced ro.vendor.build.fingerprint -> {sys_fp}")
+PYFP
+  debugfs -w "$IMG" <<EOF
+rm $VP
+write $WORK/patch/vendor.build.new.prop $VP
+sif $VP mode 0100644
+sif $VP uid 0
+sif $VP gid 0
+ea_set -f $WORK/patch/vendor.build.xattr $VP security.selinux
+EOF
+else
+  echo "WARNING: vendor/build.prop not found in system.img; skipping fingerprint sync"
+fi
+
+# B. Inject native RIL telephony.db symlink + prox_cal & SC2331 Wi-Fi neigh init script
 # Patch libsec-ril*.so to read /vendor/telephony.db -> /data/user_de/0/.../telephony.db
 for lib in libsec-ril.so libsec-ril-dsds.so; do
     debugfs -R "dump $P/vendor/lib/$lib $WORK/patch/$lib" "$IMG"
@@ -123,8 +175,27 @@ done
 
 cat <<'RC' > "$WORK/patch/init.j2xlte_portfix.rc"
 # Native SM-J210F (j2xlte) fixes for LineageOS 16.0
+on boot
+    # Prevent SC2331 CMD_IP_REACHABILITY_LOST (NUD_FAILED) drops on IPv4 & IPv6
+    write /proc/sys/net/ipv4/neigh/default/ucast_solicit 10
+    write /proc/sys/net/ipv4/neigh/default/mcast_solicit 10
+    write /proc/sys/net/ipv4/neigh/default/retrans_time_ms 2000
+    write /proc/sys/net/ipv4/neigh/default/base_reachable_time_ms 60000
+    write /proc/sys/net/ipv6/neigh/default/ucast_solicit 10
+    write /proc/sys/net/ipv6/neigh/default/mcast_solicit 10
+    write /proc/sys/net/ipv6/neigh/default/retrans_time_ms 2000
+    write /proc/sys/net/ipv6/neigh/default/base_reachable_time_ms 60000
+
 on property:sys.boot_completed=1
     chmod 0644 /efs/FactoryApp/prox_cal
+    write /proc/sys/net/ipv4/neigh/wlan0/ucast_solicit 10
+    write /proc/sys/net/ipv4/neigh/wlan0/mcast_solicit 10
+    write /proc/sys/net/ipv4/neigh/wlan0/retrans_time_ms 2000
+    write /proc/sys/net/ipv4/neigh/wlan0/base_reachable_time_ms 60000
+    write /proc/sys/net/ipv6/neigh/wlan0/ucast_solicit 10
+    write /proc/sys/net/ipv6/neigh/wlan0/mcast_solicit 10
+    write /proc/sys/net/ipv6/neigh/wlan0/retrans_time_ms 2000
+    write /proc/sys/net/ipv6/neigh/wlan0/base_reachable_time_ms 60000
 RC
 printf 'u:object_r:system_file:s0\0' > "$WORK/patch/sysfile.xattr"
 printf 'u:object_r:vendor_file:s0\0' > "$WORK/patch/vendorfile.xattr"
